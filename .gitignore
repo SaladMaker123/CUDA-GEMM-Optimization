@@ -1,0 +1,36 @@
+# Compiled binaries
+*.o
+*.a
+*.so
+*.x
+*.out
+print-device-info
+build/
+
+# Profiling reports
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+**/ncu/**/*.csv
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Temporary experiment files
+*.log
+*.tar.gz
+*.zip
+*-sass.txt
+
+# Editor
+.vscode/
+
+# Credentials
+.env
+.env.*
+!.env.example
