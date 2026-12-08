@@ -34,3 +34,6 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+# TASK5 retest outputs
+/operators/gemm/task5/results/retest*/

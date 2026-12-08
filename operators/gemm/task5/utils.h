@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include <cuda_profiler_api.h>
+#include <cstdint>
+#include <string>
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
 
@@ -173,6 +176,28 @@ inline float median(std::vector<float> values)
 // CUDA Event Timing
 // =====================================
 
+// L2 Cache Eviction
+static __global__ void evictL2Kernel(
+    uint32_t* data,
+    size_t count
+)
+{
+    const size_t tid =
+        size_t(blockIdx.x) * blockDim.x +
+        threadIdx.x;
+
+    const size_t stride =
+        size_t(gridDim.x) * blockDim.x;
+
+    for (size_t i = tid;
+         i < count;
+         i += stride)
+    {
+        data[i] += 1u;
+    }
+}
+
+
 template <typename Func>
 float benchmark(Func launch)
 {
@@ -184,6 +209,59 @@ float benchmark(Func launch)
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    const char* mode =
+        std::getenv("HGEMM_CACHE_MODE");
+
+    const bool cold =
+        mode != nullptr &&
+        std::string(mode) == "cold";
+
+    uint32_t* flushBuffer = nullptr;
+
+    size_t flushCount = 0;
+
+    if (cold)
+    {
+        int device = 0;
+
+        cudaDeviceProp prop{};
+
+        CUDA_CHECK(cudaGetDevice(&device));
+
+        CUDA_CHECK(
+            cudaGetDeviceProperties(
+                &prop, device
+            )
+        );
+
+        if (prop.l2CacheSize <= 0)
+        {
+            std::cerr << "Invalid L2 cache size\n";
+            std::exit(EXIT_FAILURE);
+        }
+
+        const size_t flushBytes =
+            size_t(prop.l2CacheSize) * 4;
+
+        flushCount =
+            flushBytes / sizeof(uint32_t);
+
+        CUDA_CHECK(
+            cudaMalloc(
+                &flushBuffer,
+                flushBytes
+            )
+        );
+
+        CUDA_CHECK(
+            cudaMemset(
+                flushBuffer,
+                0,
+                flushBytes
+            )
+        );
+    }
+
     cudaEvent_t start, stop;
 
     CUDA_CHECK(cudaEventCreate(&start));
@@ -193,6 +271,16 @@ float benchmark(Func launch)
 
     for (int i = 0; i < REPEAT; ++i)
     {
+        if (cold)
+        {
+            evictL2Kernel<<<1024, 256>>>(
+                flushBuffer,
+                flushCount
+            );
+
+            CUDA_CHECK(cudaGetLastError());
+        }
+
         CUDA_CHECK(cudaEventRecord(start));
 
         launch();
@@ -208,6 +296,11 @@ float benchmark(Func launch)
 
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
+
+    if (flushBuffer != nullptr)
+    {
+        CUDA_CHECK(cudaFree(flushBuffer));
+    }
 
     return median(times);
 }
@@ -368,9 +461,44 @@ inline int runBenchmark(
         passed = checkResult(hC, hRef);
     }
 
+    // NCU Profiling
+
+    const bool profiling =
+        std::getenv("HGEMM_PROFILE") != nullptr;
+
+    if (passed && profiling)
+    {
+        auto profileLaunch = [&]()
+        {
+            if (launchKernel != nullptr)
+                kernel();
+            else
+                cublas();
+        };
+
+        for (int i = 0; i < WARMUP; ++i)
+        {
+            profileLaunch();
+        }
+
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        CUDA_CHECK(cudaProfilerStart());
+
+        profileLaunch();
+
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        CUDA_CHECK(cudaProfilerStop());
+
+        std::cout << "[PASS] NCU profiling launch\n";
+    }
+
     // Performance Test
 
-    if (passed)
+    else if (passed)
     {
         std::vector<float> kernelTimes;
         std::vector<float> cublasTimes;
@@ -403,7 +531,7 @@ inline int runBenchmark(
             cublasTimes.push_back(cublasMs);
 
             std::cout << std::fixed
-                      << std::setprecision(3)
+                      << std::setprecision(6)
                       << "Round " << round + 1;
 
             if (launchKernel != nullptr)
